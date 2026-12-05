@@ -589,7 +589,8 @@ def qsa_prepare(
     """Normalize Q, compress K, then update the circular raw state.
 
     Also prepares the main attention (QK-norm/RoPE, gate copy, K/V cache write)
-    and returns its Q (in the cache's dtype, so FP8 with an FP8 cache) and gate.
+    and returns its Q (in the cache's dtype, so FP8 with an FP8 cache; BF16 with
+    an int8 per-token-head cache) and gate.
 
     ``main_kv_pth``: ``main_kv_cache`` is an int8 per-token-head cache
     ``(B, N, H, 2 * half)`` (see ``qsa_pth_kv_views``); each K and V head is
@@ -619,7 +620,12 @@ def qsa_prepare(
     num_main_kv_heads = main_kv_cache.shape[2]
     num_main_q_heads = main_qkv.shape[1] // (2 * main_head_dim) - num_main_kv_heads
     main_gate_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
-    main_q_out = torch.empty_like(main_gate_out, dtype=main_kv_cache.dtype)
+    # FP8 Q with an FP8 cache; an int8 per-token-head cache keeps BF16 Q (the
+    # kernels widen its int8 K/V, or quantize Q themselves for the int8 dot).
+    main_q_out = torch.empty_like(
+        main_gate_out,
+        dtype=main_qkv.dtype if main_kv_pth else main_kv_cache.dtype,
+    )
     if num_tokens == 0:
         return main_q_out, main_gate_out
     num_q_heads, head_dim = q_out.shape[1:]
