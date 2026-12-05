@@ -4,6 +4,8 @@
 value projection, the prefill checkpoints of its short conv, and the refusal of
 the V1 model runner."""
 
+import re
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -96,43 +98,97 @@ def test_key_and_value_load_into_one_projection() -> None:
         assert cls.packed_modules_mapping["kv_proj"] == ["key_proj", "value_proj"]
 
 
-@pytest.mark.parametrize(
-    ("enable_prefix_caching", "alignment"), [(True, 1), (False, None)]
-)
-def test_checkpoint_alignment_follows_prefix_caching(
-    enable_prefix_caching, alignment
-) -> None:
-    ple = _make_ple(enable_prefix_caching)
-    assert ple.get_prefill_checkpoint_alignment() == alignment
+class _GdnStub:
+    """A Mamba layer that declares a fixed checkpoint alignment, standing in for
+    the GDN layers (the SYCL prefill declares 64)."""
+
+    requires_grid_checkpoint_alignment = False
+
+    def __init__(self, alignment: int | None) -> None:
+        self.alignment = alignment
+
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        return self.alignment
 
 
-def test_kv_cache_config_takes_checkpoints_when_every_layer_can(monkeypatch) -> None:
-    ple = _make_ple(True)
+def _model_config(monkeypatch, ple, gdn_alignment: int | None) -> VllmConfig:
+    """A config whose Mamba layers are the PLE layer and one GDN stub, with the
+    resolver (`get_layers_from_vllm_config`) reading those two."""
+    layers = {"ple": ple, "gdn": _GdnStub(gdn_alignment)}
     monkeypatch.setattr(
-        xpu_model, "get_mamba_prefill_checkpoint_grid", lambda config: 16
+        mamba_abstract, "get_layers_from_vllm_config", lambda *a, **k: layers
     )
     monkeypatch.setattr(
         mamba_abstract, "get_mamba_num_speculative_blocks", lambda config: 0
     )
-    vllm_config = cast(VllmConfig, SimpleNamespace(cache_config=ple.cache_config))
-    monkeypatch.setattr(
-        xpu_model, "get_mamba_prefill_checkpoint_alignment", lambda config: None
-    )
-    assert ple.get_kv_cache_checkpoint_alignment(vllm_config) is None
-    params = ple.get_kv_cache_config(vllm_config).manager_config.params
+    return cast(VllmConfig, SimpleNamespace(cache_config=ple.cache_config))
+
+
+def _checkpoint_params(ple, vllm_config):
+    return ple.get_kv_cache_config(vllm_config).manager_config.params
+
+
+def test_checkpoint_switch_is_off_by_default(monkeypatch) -> None:
+    monkeypatch.delenv("VLLM_XPU_GDN_PREFILL_CHECKPOINTS", raising=False)
+    ple = _make_ple(True)
+    vllm_config = _model_config(monkeypatch, ple, gdn_alignment=64)
+    assert ple.get_cache_checkpoint_alignment() is None
+    assert mamba_abstract.get_mamba_prefill_checkpoint_alignment(vllm_config) is None
+    assert mamba_abstract.get_kv_cache_checkpoint_alignment(vllm_config) is None
+    params = _checkpoint_params(ple, vllm_config)
     assert params.num_prefill_checkpoint_blocks == 0
     assert params.prefill_checkpoint_alignment is None
-    monkeypatch.setattr(
-        xpu_model, "get_mamba_prefill_checkpoint_alignment", lambda config: 1
-    )
-    assert ple.get_kv_cache_checkpoint_alignment(vllm_config) == 16
+
+
+def test_switch_takes_checkpoints_when_every_layer_can(monkeypatch) -> None:
+    monkeypatch.setenv("VLLM_XPU_GDN_PREFILL_CHECKPOINTS", "1")
+    ple = _make_ple(True)
+    vllm_config = _model_config(monkeypatch, ple, gdn_alignment=64)
+    assert ple.get_cache_checkpoint_alignment() == 1
+    # lcm(1, 64): the GDN layers' alignment is the model's.
+    assert mamba_abstract.get_mamba_prefill_checkpoint_alignment(vllm_config) == 64
+    assert mamba_abstract.get_kv_cache_checkpoint_alignment(vllm_config) == 64
     layer_config = ple.get_kv_cache_config(vllm_config)
     assert layer_config.manager_config.manager_cls is MambaManager
     assert isinstance(layer_config.spec, MambaSpec)
     params = layer_config.manager_config.params
     assert params.enable_prefix_caching
     assert params.num_prefill_checkpoint_blocks == 1
-    assert params.prefill_checkpoint_alignment == 16
+    assert params.prefill_checkpoint_alignment == 64
+
+
+def test_switch_without_a_gdn_export_takes_none(monkeypatch) -> None:
+    # The scheduler takes internal checkpoints only when every layer can.
+    monkeypatch.setenv("VLLM_XPU_GDN_PREFILL_CHECKPOINTS", "1")
+    ple = _make_ple(True)
+    vllm_config = _model_config(monkeypatch, ple, gdn_alignment=None)
+    assert mamba_abstract.get_kv_cache_checkpoint_alignment(vllm_config) is None
+    params = _checkpoint_params(ple, vllm_config)
+    assert params.num_prefill_checkpoint_blocks == 0
+    assert params.prefill_checkpoint_alignment is None
+
+
+def test_switch_needs_prefix_caching(monkeypatch) -> None:
+    monkeypatch.setenv("VLLM_XPU_GDN_PREFILL_CHECKPOINTS", "1")
+    ple = _make_ple(False)
+    vllm_config = _model_config(monkeypatch, ple, gdn_alignment=64)
+    assert mamba_abstract.get_kv_cache_checkpoint_alignment(vllm_config) is None
+
+
+def test_no_layer_declares_the_pre_70289_checkpoint_methods() -> None:
+    # `MambaBase` reads `get_cache_checkpoint_alignment`; a layer that still
+    # defines the old names is read as "cannot export" and never checkpoints.
+    root = Path(__file__).resolve().parents[3] / "vllm"
+    old = re.compile(
+        r"def (get_prefill_checkpoint_alignment|get_kv_cache_checkpoint_alignment)"
+        r"\(self"
+    )
+    stale = [
+        str(path.relative_to(root))
+        for path in root.rglob("*.py")
+        if old.search(path.read_text())
+    ]
+    assert not stale, stale
 
 
 def test_prefill_exports_its_checkpoint(monkeypatch) -> None:
