@@ -90,4 +90,3 @@ class MambaAwareLRUCachePolicy(LRUCachePolicy):
                 self._ranks[key] = (_DEMOTED_RANK_BASE + self._num_demoted, 0)
                 if key in self._evictable:
                     self._push_evictable(key)
-        self._maybe_compact_heap()
