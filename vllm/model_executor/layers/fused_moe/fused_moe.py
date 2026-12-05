@@ -772,6 +772,9 @@ def invoke_fused_moe_wna16_triton_kernel(
 
     M = A.size(0)
     num_tokens = M * top_k
+    # Per-channel scales ([E, N, 1], group size -1): one group spans this
+    # GEMM's whole K, which differs between the gate/up and down projections.
+    group_size = block_shape[1] if block_shape[1] > 0 else A.size(1)
 
     EM = sorted_token_ids.size(0)
     if A.size(0) < config["BLOCK_SIZE_M"]:
@@ -793,7 +796,7 @@ def invoke_fused_moe_wna16_triton_kernel(
             size_k=A.size(1),
             size_n=B.size(1),
             num_experts=B.size(1),
-            group_size=block_shape[1],
+            group_size=group_size,
             real_top_k=top_k,
             block_size_m=config["BLOCK_SIZE_M"],
         )
@@ -862,7 +865,7 @@ def invoke_fused_moe_wna16_triton_kernel(
         B_zp.stride(2) if B_zp is not None else 0,
         B_zp.stride(1) if B_zp is not None else 0,
         block_k_diviable=A.size(1) % config["BLOCK_SIZE_K"] == 0,
-        group_size=block_shape[1],
+        group_size=group_size,
         MUL_ROUTED_WEIGHT=mul_routed_weight,
         top_k=top_k,
         compute_type=compute_type,

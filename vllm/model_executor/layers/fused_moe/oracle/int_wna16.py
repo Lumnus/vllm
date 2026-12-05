@@ -180,7 +180,9 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
     if current_platform.is_cpu():
         return [WNA16MoEBackend.ZEN_CPU, WNA16MoEBackend.CPU]
     if current_platform.is_xpu():
-        return [WNA16MoEBackend.XPU]
+        # The XPU grouped GEMM takes int4 only; the Triton experts serve 8-bit
+        # weights (W8A16) there, see _weight_key_incompatibility_reason.
+        return [WNA16MoEBackend.XPU, WNA16MoEBackend.TRITON]
 
     backends = [
         # Native HIP kernels, gated on gfx11 / gfx1100 by
@@ -382,6 +384,26 @@ def _backend_incompatibility_reason(
     return None
 
 
+_WNA16_8BIT_TYPES = (scalar_types.uint8b128, scalar_types.uint8)
+
+
+def _weight_key_incompatibility_reason(
+    backend: WNA16MoEBackend, weight_key: QuantKey | None
+) -> str | None:
+    """Why automatic selection skips `backend` for `weight_key`, or None. On
+    XPU the Triton experts are the W8A16 path only: int4 stays on the XPU
+    grouped GEMM, and a layout that GEMM refuses keeps failing as before
+    instead of moving to Triton silently. An explicit `--moe-backend triton`
+    is not filtered."""
+    if (
+        backend == WNA16MoEBackend.TRITON
+        and current_platform.is_xpu()
+        and (weight_key is None or weight_key.dtype not in _WNA16_8BIT_TYPES)
+    ):
+        return "on XPU the Triton WNA16 experts serve 8-bit weights only"
+    return None
+
+
 def map_wna16_backend(runner_backend: MoEBackend) -> WNA16MoEBackend:
     """Map user's MoEBackend to WNA16MoEBackend."""
     mapping = {
@@ -544,7 +566,9 @@ def select_wna16_moe_backend(
     )
 
     for backend in AVAILABLE_BACKENDS:
-        reason = _backend_incompatibility_reason(
+        reason = _weight_key_incompatibility_reason(
+            backend, weight_key
+        ) or _backend_incompatibility_reason(
             backend,
             config,
             quant_config,

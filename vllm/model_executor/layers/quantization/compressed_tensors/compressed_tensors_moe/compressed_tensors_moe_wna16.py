@@ -121,8 +121,9 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
             assert check_moe_marlin_supports_config(
                 self.moe, self.group_size, allow_tile_padding=True
             )
-        else:
-            # channelwise is not supported by this kernel
+        elif self.wna16_backend != WNA16MoEBackend.TRITON:
+            # channelwise is not supported by these kernels; the Triton
+            # experts read per-channel scales as one group spanning K.
             assert weight_quant.strategy == "group"
 
     def _packed_dim(self, dim: int) -> int:
