@@ -29,8 +29,11 @@ This kernel does the same within Triton:
    layout split-K uses), and ``_qsa_attn2_merge_kernel`` combines a row's tiles
    with an online log-sum-exp merge, rounds to BF16 and applies the gate. The
    merge reads the row's valid count, so tiles past it are never read.
-4. **Rows go in chunks** (``row_chunk``) so the partial workspace stays bounded.
-   It is a transient allocation like split-K's partials.
+4. **Rows go in chunks** of at most ``_WORKSPACE_ROWS`` so the partial
+   workspace is bounded by the selection width and the heads, not by the batch.
+   The workspace is one FP32 buffer per device, shared by every layer, which
+   the memory profile reserves at its worst case and holds
+   (``reserve_qsa_attn2_workspace``), so the KV cache is sized after it.
 5. Every dot is M 8, N = BLOCK_N or DC >= 16, K = DC or BLOCK_N >= 16: DPAS
    eligible and legal under Triton's N/K >= 16 minimum on XPU.
 """
@@ -526,6 +529,81 @@ _INT8_DOT_MIN_ROWS = 32
 _GRF_MODE = {"grf_mode": "256"}
 # Rows at/above which a use_prefill_config call takes the prefill region.
 _PREFILL_ROWS = 2048
+# Rows of one launch at most: the prefill launch's chunk. A call with more rows
+# (the decode launch takes up to _PREFILL_ROWS - 1 prefill rows, and a decode
+# call any number) runs in chunks of this many. Rows are independent, so the
+# output is the same; the partials of one launch are then bounded by the
+# selection width and the heads (64 tiles x 512 rows x 8 heads x 257 FP32 =
+# 257 MiB at TP2 of a 2,048 selection), not by the batch (2,047 rows on the
+# decode launch were 1,028 MiB).
+_WORKSPACE_ROWS = _PREFILL.row_chunk
+# The narrowest tile any launch takes: the most tiles, so the most partials.
+_MIN_BLOCK_N = min(
+    launch.block_n
+    for launch in (
+        _DECODE,
+        _PREFILL,
+        *_INT8_DOT_DECODE.values(),
+        *_INT8_DOT_PREFILL.values(),
+    )
+)
+
+# The partials workspace (FP32 tile outputs, then their log2-sum-exps), one per
+# device, shared by every QSA layer. A per-call allocation is invisible to the
+# memory profile (the profile run carries no attention metadata, so attn2 never
+# runs in it): the KV cache then takes the memory and the first mid-sized
+# prefill runs out of it. The QSA owner's profile branch reserves it at its
+# worst case and it is held, so the profile counts it as resident memory.
+_workspace: dict[torch.device, torch.Tensor] = {}
+
+
+def qsa_attn2_workspace_numel(
+    max_rows: int, num_query_heads: int, head_dim: int, selection_width: int
+) -> int:
+    """FP32 elements of the partials of any call of up to ``max_rows`` rows."""
+    rows = max(1, min(max_rows, _WORKSPACE_ROWS))
+    num_tiles = triton.cdiv(selection_width, _MIN_BLOCK_N)
+    return num_tiles * rows * num_query_heads * (head_dim + 1)
+
+
+def reserve_qsa_attn2_workspace(
+    device: torch.device | str | None, numel: int
+) -> torch.Tensor:
+    """Return the shared partials workspace of `device`, of at least `numel`
+    FP32 elements. Allocates it on first use and grows it only if a caller
+    needs more; `device=None` is the default device."""
+    device = torch.empty(0, device=device).device
+    workspace = _workspace.get(device)
+    if workspace is not None and workspace.numel() >= numel:
+        return workspace
+    if workspace is not None:
+        logger.warning_once(
+            "Qwen4Exp QSA attn2: the partials workspace grows past its reserved "
+            "size (%d to %d FP32); the memory profile did not count the growth.",
+            workspace.numel(),
+            numel,
+        )
+    # Release the old buffer first, so growing never holds both.
+    _workspace.pop(device, None)
+    workspace = torch.empty(numel, dtype=torch.float32, device=device)
+    _workspace[device] = workspace
+    return workspace
+
+
+def reserve_qsa_attn2_profile_workspace(
+    device: torch.device | str | None,
+    max_num_batched_tokens: int | None,
+    num_query_heads: int,
+    head_dim: int,
+    selection_width: int,
+) -> torch.Tensor:
+    """Reserve the workspace at the worst case the scheduler limits allow (the
+    memory profile's call). No limit known: the full ``_WORKSPACE_ROWS``."""
+    max_rows = max_num_batched_tokens or _WORKSPACE_ROWS
+    return reserve_qsa_attn2_workspace(
+        device,
+        qsa_attn2_workspace_numel(max_rows, num_query_heads, head_dim, selection_width),
+    )
 
 
 def _select_launch(
@@ -597,16 +675,19 @@ def qsa_sparse_paged_attention_attn2(
             **int8_dot_gather_kwargs(k_cache, v_cache, head_dim),
         }
     rows_total = q.shape[0]
-    row_chunk = max(1, min(launch.row_chunk, rows_total))
+    row_chunk = max(1, min(launch.row_chunk, rows_total, _WORKSPACE_ROWS))
     num_tiles = triton.cdiv(selection_width, launch.block_n)
     tiles_per_prog = min(launch.tiles_per_prog, num_tiles)
-    partial_output = torch.empty(
-        (num_tiles, row_chunk, q.shape[1], head_dim),
-        dtype=torch.float32,
-        device=q.device,
+    # Both partials are carved from the held workspace (the kernels index them
+    # by the launch's rows, so the views only need to be large enough).
+    output_numel = num_tiles * row_chunk * q.shape[1] * head_dim
+    lse_numel = num_tiles * row_chunk * q.shape[1]
+    workspace = reserve_qsa_attn2_workspace(q.device, output_numel + lse_numel)
+    partial_output = workspace[:output_numel].view(
+        num_tiles, row_chunk, q.shape[1], head_dim
     )
-    partial_lse = torch.empty(
-        (num_tiles, row_chunk, q.shape[1]), dtype=torch.float32, device=q.device
+    partial_lse = workspace[output_numel : output_numel + lse_numel].view(
+        num_tiles, row_chunk, q.shape[1]
     )
     progs = triton.cdiv(num_tiles, tiles_per_prog)
     for r0 in range(0, rows_total, row_chunk):
@@ -844,7 +925,10 @@ def warmup_qsa_sparse_paged_attention_attn2(
 
 __all__ = [
     "int8_dot_gather_kwargs",
+    "qsa_attn2_workspace_numel",
     "qsa_sparse_paged_attention_attn2",
     "quantize_q_int8",
+    "reserve_qsa_attn2_profile_workspace",
+    "reserve_qsa_attn2_workspace",
     "warmup_qsa_sparse_paged_attention_attn2",
 ]
