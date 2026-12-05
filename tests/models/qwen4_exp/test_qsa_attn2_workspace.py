@@ -167,6 +167,8 @@ def _owner():
     # The owner module imports the Qwen VL processors, which need torchvision;
     # the CPU harness venv has none, so these run where the engine runs.
     pytest.importorskip("torchvision")
+    # The model module first: the owner and the model import each other.
+    from vllm.models.qwen4_exp.nvidia import model as _model  # noqa: F401
     from vllm.models.qwen4_exp.nvidia import qsa as owner
 
     return owner
