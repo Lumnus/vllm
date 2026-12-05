@@ -36,6 +36,7 @@ from transformers import (
     Qwen4ExpTextConfig,
 )
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
@@ -48,11 +49,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.mamba.abstract import (
-    MambaBase,
-    get_mamba_prefill_checkpoint_alignment,
-    get_mamba_prefill_checkpoint_grid,
-)
+from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointExporter,
 )
@@ -453,21 +450,15 @@ class Qwen4ExpPLE(nn.Module, MambaBase):
             num_spec=self.num_spec_tokens,
         )
 
-    def get_prefill_checkpoint_alignment(self) -> int | None:
-        return 1 if self.cache_config.enable_prefix_caching else None
-
-    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
-        # The scheduler takes internal checkpoints only when every Mamba layer
-        # can export them.
-        if (
-            self.get_prefill_checkpoint_alignment() is None
-            or get_mamba_prefill_checkpoint_alignment(vllm_config) is None
-        ):
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        # The window ending at a checkpoint is a copy of its last inputs, so
+        # any position works. The model takes internal prefill checkpoints only
+        # when every Mamba layer can export them (the GDN layers declare theirs
+        # when prefix caching is on), so this layer is the model's switch:
+        # off, the scheduler splits the prefill at the boundary, as before.
+        if not envs.VLLM_XPU_GDN_PREFILL_CHECKPOINTS:
             return None
-        grid = get_mamba_prefill_checkpoint_grid(vllm_config)
-        # Offsets are multiples of the grid, so the window holds only inputs.
-        assert grid >= self.hist
-        return grid
+        return 1
 
     def accept_checkpoint_tensor(self, name: str, tensor: torch.Tensor) -> None:
         """Keep one ``ngram_embedding`` checkpoint tensor (``shard_<i>.weight``
