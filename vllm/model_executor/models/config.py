@@ -1587,24 +1587,32 @@ class Qwen3_5ForCausalLMConfig(Qwen3_5ForConditionalGenerationConfig):
 def _verify_qwen4_exp_dflash2(spec_config: "SpeculativeConfig", text_config) -> None:
     """Refuse what the Qwen4Exp target-feature capture was not built for.
 
-    The XPU model captures each layer the drafter's ``target_layer_ids`` name,
-    completed and averaged over the hyper-connection streams, which is the
-    feature a DFlash2 drafter for this model is trained on. The drafter must
-    match the target's hidden and vocab sizes, and a block of ``block_size``
+    The XPU model captures at each layer the drafter's ``target_layer_ids`` name
+    the feature the drafter is trained on, which its config selects
+    (``vllm.models.qwen4_exp.common.dflash_taps``): layer ``k`` completed and
+    averaged over the hyper-connection streams (``stream_mean``, the default), or
+    the attention input of layer ``k + 1``, the learned hyper-connection mix after
+    PLE (``post_next_hc_mix``, drafters trained on SGLang captures). The drafter
+    must match the target's hidden and vocab sizes, and a block of ``block_size``
     holds at most ``block_size - 1`` proposals.
     """
+    from vllm.models.qwen4_exp.common.dflash_taps import (
+        dflash_taps_next_attention_input,
+    )
     from vllm.platforms import current_platform
 
     draft = spec_config.draft_model_config.hf_config
     dflash_config = getattr(draft, "dflash_config", None) or {}
     layer_ids = dflash_config.get("target_layer_ids")
+    # The next layer's attention input has to exist: layer ``k + 1`` is the last
+    # one at most, so a tap lies in ``1 .. num_hidden_layers - 2``.
+    last_tap = text_config.num_hidden_layers - (
+        2 if dflash_taps_next_attention_input(draft) else 0
+    )
     layers_ok = (
         isinstance(layer_ids, list)
         and len(layer_ids) > 0
-        and all(
-            isinstance(i, int) and 1 <= i <= text_config.num_hidden_layers
-            for i in layer_ids
-        )
+        and all(isinstance(i, int) and 1 <= i <= last_tap for i in layer_ids)
     )
     if (
         not current_platform.is_xpu()
