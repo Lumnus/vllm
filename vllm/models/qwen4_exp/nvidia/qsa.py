@@ -1150,6 +1150,20 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             reserve_qsa_prefill_scratch(output.device)
             logits_bytes = 0
             cfg = get_current_vllm_config_or_none()
+            if current_platform.is_xpu():
+                # The XPU attn2 partials workspace, held the same way at its
+                # worst case (a per-call allocation would be invisible here).
+                from ..xpu.ops.qsa_attn2 import reserve_qsa_attn2_profile_workspace
+
+                reserve_qsa_attn2_profile_workspace(
+                    output.device,
+                    cfg.scheduler_config.max_num_batched_tokens
+                    if cfg is not None
+                    else None,
+                    self.num_heads,
+                    self.head_dim,
+                    self.topk_indices_buffer.shape[1] - 1,
+                )
             if cfg is not None:
                 spec = cfg.speculative_config
                 num_spec = spec.num_speculative_tokens if spec is not None else 0

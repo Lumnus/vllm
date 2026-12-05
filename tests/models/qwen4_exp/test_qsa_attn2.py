@@ -75,7 +75,9 @@ def _reference(inputs: SimpleNamespace) -> torch.Tensor:
     return out
 
 
-def _check_against_reference(block_n, num_dchunk, row_chunk, tiles_per_prog) -> None:
+def _check_against_reference(
+    block_n, num_dchunk, row_chunk, tiles_per_prog, workspace_rows=None
+) -> None:
     """Runs in a process with TRITON_INTERPRET=1, which triton reads at import."""
     from triton.runtime import interpreter
 
@@ -95,6 +97,8 @@ def _check_against_reference(block_n, num_dchunk, row_chunk, tiles_per_prog) -> 
     builder.create_masked_load = masked_load  # type: ignore[method-assign]
     builder.create_masked_store = masked_store  # type: ignore[method-assign]
     qsa_attn2._DECODE = _Launch(block_n, num_dchunk, row_chunk, tiles_per_prog)
+    if workspace_rows is not None:
+        qsa_attn2._WORKSPACE_ROWS = workspace_rows
     # A launch option of the XPU backend only.
     qsa_attn2._GRF_MODE = {}
     inputs = _inputs()
@@ -124,6 +128,7 @@ def _check_against_reference(block_n, num_dchunk, row_chunk, tiles_per_prog) -> 
         pytest.param((16, 4, 4096, 1), id="one_tile_per_program"),
         pytest.param((32, 2, 2, 3), id="row_chunks"),
         pytest.param((64, 8, 4096, 2), id="wide_tiles"),
+        pytest.param((32, 8, 4096, 1, 2), id="workspace_row_chunks"),
     ],
 )
 def test_attn2_matches_reference(launch) -> None:
@@ -148,6 +153,10 @@ def test_shipped_launches_fit_the_chunking_and_regions() -> None:
     assert qsa_attn2._select_launch(4096, True) is qsa_attn2._PREFILL
     assert qsa_attn2._select_launch(4096, False) is qsa_attn2._DECODE
     assert qsa_attn2._select_launch(16, True) is qsa_attn2._DECODE
+    # The workspace bound is the prefill chunk, so the prefill launch is as
+    # measured and only the decode launch's larger calls are chunked.
+    assert qsa_attn2._PREFILL.row_chunk == qsa_attn2._WORKSPACE_ROWS
+    assert qsa_attn2._MIN_BLOCK_N == 32
 
 
 @pytest.mark.parametrize("xpu", [True, False])
