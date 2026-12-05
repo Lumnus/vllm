@@ -521,6 +521,8 @@ def _child_fused_prepare(nkv: int, cell: str) -> None:
     i8 = torch.zeros(nb, nkv, page, 2 * h, dtype=torch.int8).transpose(1, 2)
     q16, g16 = run(bf16, False)
     q8, g8 = run(i8, True)
+    # torch.equal promotes across dtypes: check the dtype the attention takes.
+    assert q8.dtype == torch.bfloat16
     assert torch.equal(q16, q8) and torch.equal(g16, g8)
 
     live = slots[slots >= 0]
