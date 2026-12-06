@@ -79,6 +79,18 @@ def _check_against_reference(
     block_n, num_dchunk, row_chunk, tiles_per_prog, workspace_rows=None
 ) -> None:
     """Runs in a process with TRITON_INTERPRET=1, which triton reads at import."""
+    _patch_interpreter()
+    qsa_attn2._DECODE = _Launch(block_n, num_dchunk, row_chunk, tiles_per_prog)
+    if workspace_rows is not None:
+        qsa_attn2._WORKSPACE_ROWS = workspace_rows
+    # A launch option of the XPU backend only.
+    qsa_attn2._GRF_MODE = {}
+    inputs = _inputs()
+    out = _run_attn2(inputs, False)
+    torch.testing.assert_close(out.float(), _reference(inputs), rtol=0, atol=2e-2)
+
+
+def _patch_interpreter() -> None:
     from triton.runtime import interpreter
 
     builder = interpreter.InterpreterBuilder
@@ -96,12 +108,9 @@ def _check_against_reference(
 
     builder.create_masked_load = masked_load  # type: ignore[method-assign]
     builder.create_masked_store = masked_store  # type: ignore[method-assign]
-    qsa_attn2._DECODE = _Launch(block_n, num_dchunk, row_chunk, tiles_per_prog)
-    if workspace_rows is not None:
-        qsa_attn2._WORKSPACE_ROWS = workspace_rows
-    # A launch option of the XPU backend only.
-    qsa_attn2._GRF_MODE = {}
-    inputs = _inputs()
+
+
+def _run_attn2(inputs: SimpleNamespace, use_prefill_config: bool) -> torch.Tensor:
     out = torch.empty_like(inputs.q)
     qsa_attn2.qsa_sparse_paged_attention_attn2(
         inputs.q,
@@ -110,14 +119,39 @@ def _check_against_reference(
         inputs.indices,
         inputs.table,
         inputs.token_to_req,
-        False,
+        use_prefill_config,
         out,
         inputs.gate,
         HEAD_DIM**-0.5,
         1.0,
         8,
     )
-    torch.testing.assert_close(out.float(), _reference(inputs), rtol=0, atol=2e-2)
+    return out
+
+
+def _check_online_prefill(block_n, num_dchunk, row_chunk, tiles_per_prog) -> None:
+    """The prefill launch with the in-place merge against the same launch with
+    per-tile partials (and the torch reference). One program per row runs the
+    merge kernel's operations in its order, so the bits must match; several
+    partials per row differ only by FP32 summation order."""
+    _patch_interpreter()
+    qsa_attn2._PREFILL = _Launch(block_n, num_dchunk, row_chunk)
+    qsa_attn2._PREFILL_ROWS = 1
+    qsa_attn2._WORKSPACE_ROWS = row_chunk
+    qsa_attn2._GRF_MODE = {}
+    inputs = _inputs()
+    os.environ["VLLM_XPU_QSA_ATTN2_PREFILL_TPP"] = "0"
+    per_tile = _run_attn2(inputs, True)
+    os.environ["VLLM_XPU_QSA_ATTN2_PREFILL_TPP"] = str(tiles_per_prog)
+    # The shared workspace still holds the per-tile run's partials: the online
+    # launch must not read any of them.
+    online = _run_attn2(inputs, True)
+    num_tiles = -(-SELECTED // block_n)
+    if -(-num_tiles // min(tiles_per_prog, num_tiles)) == 1:
+        assert torch.equal(online, per_tile)
+    else:
+        torch.testing.assert_close(online.float(), per_tile.float(), rtol=0, atol=2e-3)
+    torch.testing.assert_close(online.float(), _reference(inputs), rtol=0, atol=2e-2)
 
 
 @pytest.mark.parametrize(
@@ -144,6 +178,49 @@ def test_attn2_matches_reference(launch) -> None:
         env={**os.environ, "TRITON_INTERPRET": "1"},
         timeout=300,
     )
+
+
+@pytest.mark.parametrize(
+    "launch",
+    [
+        pytest.param((32, 8, 512, 2), id="two_tiles_per_partial"),
+        pytest.param((32, 8, 512, 3), id="uneven_last_program"),
+        pytest.param((32, 8, 512, 5), id="one_program_fused"),
+        pytest.param((32, 8, 512, 64), id="fused_clamped"),
+        pytest.param((32, 2, 2, 3), id="row_chunks"),
+        pytest.param((64, 8, 4096, 2), id="wide_tiles_fused"),
+        pytest.param((16, 4, 3, 4), id="narrow_tiles"),
+    ],
+)
+def test_attn2_online_prefill_matches_per_tile_partials(launch) -> None:
+    root = Path(__file__).parents[3]
+    code = (
+        "from tests.models.qwen4_exp.test_qsa_attn2 import _check_online_prefill\n"
+        f"_check_online_prefill{launch}\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code],
+        check=True,
+        cwd=root,
+        env={**os.environ, "TRITON_INTERPRET": "1"},
+        timeout=600,
+    )
+
+
+def test_online_prefill_switch(monkeypatch) -> None:
+    name = "VLLM_XPU_QSA_ATTN2_PREFILL_TPP"
+    rows = qsa_attn2._PREFILL_ROWS
+    monkeypatch.delenv(name, raising=False)
+    assert qsa_attn2._prefill_online_tiles(rows, True, 64) == 0
+    monkeypatch.setenv(name, "1")
+    assert qsa_attn2._prefill_online_tiles(rows, True, 64) == 0
+    monkeypatch.setenv(name, "8")
+    assert qsa_attn2._prefill_online_tiles(rows, True, 64) == 8
+    # Prefill region only: decode-config calls and short calls keep the tiles.
+    assert qsa_attn2._prefill_online_tiles(rows, False, 64) == 0
+    assert qsa_attn2._prefill_online_tiles(rows - 1, True, 64) == 0
+    monkeypatch.setenv(name, "128")
+    assert qsa_attn2._prefill_online_tiles(rows, True, 64) == 64
 
 
 def test_shipped_launches_fit_the_chunking_and_regions() -> None:

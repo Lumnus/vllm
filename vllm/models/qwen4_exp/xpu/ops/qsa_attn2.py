@@ -36,12 +36,23 @@ This kernel does the same within Triton:
    (``reserve_qsa_attn2_workspace``), so the KV cache is sized after it.
 5. Every dot is M 8, N = BLOCK_N or DC >= 16, K = DC or BLOCK_N >= 16: DPAS
    eligible and legal under Triton's N/K >= 16 minimum on XPU.
+6. **Prefill, online merge (``VLLM_XPU_QSA_ATTN2_PREFILL_TPP``, off by
+   default).** A prefill call has thousands of rows, so the device is full
+   without splitting a row 64 ways; what the split costs there is the FP32
+   partials (64 tiles x 8 heads x 257 floats = 526 KB a row at TP2, written by
+   the tile kernel and read back by the merge). With the switch a program
+   walks N tiles and folds each into its own partial slot with the merge
+   kernel's recurrence (the ``[BM, DC]`` chunk is read, rescaled, added and
+   stored, so no full-head_dim accumulator is ever live). A row then writes
+   cdiv(tiles, N) partials; with one program per row the tile kernel writes
+   the gated output itself and the merge kernel is skipped.
 """
 
 from typing import NamedTuple
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
@@ -185,7 +196,21 @@ def _qsa_attn2_tile_kernel(
     ALIGN8: tl.constexpr = False,
     KV_ALIGN: tl.constexpr = 8,
     V_OFF: tl.constexpr = 0,
+    ONLINE: tl.constexpr = False,
+    FUSE_OUT: tl.constexpr = False,
+    output_ptr=None,
+    output_gate_ptr=None,
+    stride_output_row=0,
+    stride_output_head=0,
+    stride_output_gate_row=0,
+    stride_output_gate_head=0,
 ) -> None:
+    # ONLINE: the program's tiles are merged in place into partial slot
+    # (prog, row) with the merge kernel's log-sum-exp recurrence; after the
+    # last tile the slot holds the normalised output and its log2-sum-exp, as
+    # a per-tile partial does. FUSE_OUT (one program per row): the program
+    # instead finishes the row like the merge kernel (divide, BF16, gate) and
+    # writes the output; no merge launch follows.
     # I8DOT (needs KV_PTH): q_ptr is int8 Q with one fp32 scale per (token, query
     # head) at q_scale_ptr. 1: Q.K is an int8 x int8 -> int32 dot (no widening),
     # scores = S * q_scale * k_scale in FP32; P.V stays BF16. 2: P.V in int8 too:
@@ -226,6 +251,15 @@ def _qsa_attn2_tile_kernel(
             q_scale_ptr + row * stride_qs_row + first_head + head_offsets,
             mask=head_mask,
             other=0.0,
+        )
+
+    if ONLINE:
+        run_max = tl.full((BLOCK_M,), float("-inf"), tl.float32)
+        run_den = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        slot = (prog * num_rows + row).to(tl.int64)
+        slot_rows = (
+            partial_output_ptr
+            + (slot * NUM_QUERY_HEADS + first_head + head_offsets[:, None]) * HEAD_DIM
         )
 
     for t in range(TILES_PER_PROG):
@@ -346,8 +380,19 @@ def _qsa_attn2_tile_kernel(
                 tile_max + tl.math.log2(tl.maximum(tile_sum, 1.0e-20)),
                 -float("inf"),
             )
+            if ONLINE:
+                # The merge kernel's step for this tile (it skips a head whose
+                # tile is empty; alpha 1 and weight 0 leave it as it is).
+                has_lse = tile_lse > float("-inf")
+                next_max = tl.where(has_lse, tl.maximum(run_max, tile_lse), run_max)
+                alpha = tl.where(has_lse, tl.math.exp2(run_max - next_max), 1.0)
+                weight = tl.where(has_lse, tl.math.exp2(tile_lse - next_max), 0.0)
+                run_den = tl.where(has_lse, run_den * alpha + weight, run_den)
+                run_max = next_max
             lse_rows = partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head
-            if I8DOT >= 1 or BLOCK_M < 8:
+            if ONLINE:
+                pass
+            elif I8DOT >= 1 or BLOCK_M < 8:
                 # IGC 2.41.5 dies with a SIGFPE building the 1-D store of this
                 # row vector when its parent layout is the int8 DPAS one; the
                 # same values stored as a [BM, DC] tile masked to column 0
@@ -419,11 +464,91 @@ def _qsa_attn2_tile_kernel(
                     elif KV_PTH:
                         v_chunk = v_chunk.to(q_ptr.dtype.element_ty)
                     out_chunk = tl.dot(pv_weights.to(v_chunk.dtype), v_chunk)
+                part = out_chunk * inv_sum[:, None]
+                if ONLINE:
+                    # The slot is this program's: the first tile starts from 0.
+                    merged = tl.load(
+                        slot_rows + c * DC + dc_offsets[None, :],
+                        mask=head_mask[:, None] & (t > 0),
+                        other=0.0,
+                    )
+                    merged = tl.where(
+                        has_lse[:, None],
+                        merged * alpha[:, None] + part * weight[:, None],
+                        merged,
+                    )
+                    tl.store(
+                        slot_rows + c * DC + dc_offsets[None, :],
+                        merged,
+                        mask=head_mask[:, None],
+                    )
+                else:
+                    tl.store(
+                        part_rows + c * DC + dc_offsets[None, :],
+                        part,
+                        mask=head_mask[:, None],
+                    )
+
+    if ONLINE:
+        any_tile = prog * TILES_PER_PROG < num_tiles
+        if FUSE_OUT:
+            # The merge kernel's finish: divide, BF16 output, FP32 gate.
+            out_rows = (
+                output_ptr
+                + row * stride_output_row
+                + (first_head + head_offsets[:, None]) * stride_output_head
+            )
+            gate_rows = (
+                output_gate_ptr
+                + row * stride_output_gate_row
+                + (first_head + head_offsets[:, None]) * stride_output_gate_head
+            )
+            for c in range(NUM_DCHUNK):
+                merged = tl.load(
+                    slot_rows + c * DC + dc_offsets[None, :],
+                    mask=head_mask[:, None] & any_tile,
+                    other=0.0,
+                )
+                merged = tl.where(run_den[:, None] > 0, merged / run_den[:, None], 0.0)
+                merged = merged.to(output_ptr.dtype.element_ty).to(tl.float32)
+                gate = tl.load(
+                    gate_rows + c * DC + dc_offsets[None, :],
+                    mask=head_mask[:, None],
+                    other=0.0,
+                ).to(tl.float32)
                 tl.store(
-                    part_rows + c * DC + dc_offsets[None, :],
-                    out_chunk * inv_sum[:, None],
+                    out_rows + c * DC + dc_offsets[None, :],
+                    merged * tl.sigmoid(gate),
                     mask=head_mask[:, None],
                 )
+        elif any_tile:
+            # Normalise the slot into a partial the merge kernel reads.
+            for c in range(NUM_DCHUNK):
+                merged = tl.load(
+                    slot_rows + c * DC + dc_offsets[None, :],
+                    mask=head_mask[:, None],
+                    other=0.0,
+                )
+                tl.store(
+                    slot_rows + c * DC + dc_offsets[None, :],
+                    tl.where(run_den[:, None] > 0, merged / run_den[:, None], 0.0),
+                    mask=head_mask[:, None],
+                )
+            slot_lse = tl.where(
+                run_den > 0,
+                run_max + tl.math.log2(tl.maximum(run_den, 1.0e-30)),
+                -float("inf"),
+            )
+            slot_lse_rows = partial_lse_ptr + slot * NUM_QUERY_HEADS + first_head
+            if I8DOT >= 1 or BLOCK_M < 8:
+                # The IGC workaround of the per-tile store above.
+                tl.store(
+                    slot_lse_rows + head_offsets[:, None] + 0 * dc_offsets[None, :],
+                    slot_lse[:, None] + tl.zeros((BLOCK_M, DC), dtype=tl.float32),
+                    mask=head_mask[:, None] & (dc_offsets[None, :] == 0),
+                )
+            else:
+                tl.store(slot_lse_rows + head_offsets, slot_lse, mask=head_mask)
 
 
 @triton.jit(do_not_specialize=["num_rows"])
@@ -443,12 +568,15 @@ def _qsa_attn2_merge_kernel(
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     NUM_QUERY_HEADS: tl.constexpr,
+    TILES_PER_PART: tl.constexpr = 1,
 ) -> None:
-    """Online log-sum-exp merge of one (row, head)'s tile partials + gate."""
+    """Online log-sum-exp merge of one (row, head)'s tile partials + gate.
+
+    A partial covers TILES_PER_PART tiles (the online prefill launch)."""
     row = tl.program_id(0)
     head = tl.program_id(1)
     valid_count = tl.load(indices_ptr + row * stride_indices_row + TOPK)
-    num_tiles = tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N)
+    num_tiles = tl.cdiv(tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N), TILES_PER_PART)
     dim_offsets = tl.arange(0, HEAD_DIM)
     running_max = -float("inf")
     denominator = 0.0
@@ -616,6 +744,18 @@ def _select_launch(
     return _PREFILL if prefill else _DECODE
 
 
+def _prefill_online_tiles(
+    num_rows: int, use_prefill_config: bool, num_tiles: int
+) -> int:
+    """Tiles one program merges in place (``VLLM_XPU_QSA_ATTN2_PREFILL_TPP``),
+    or 0 for the per-tile partials. Prefill region only; a pure function of
+    the shapes and the switch."""
+    tpp = envs.VLLM_XPU_QSA_ATTN2_PREFILL_TPP
+    if tpp <= 1 or not (use_prefill_config and num_rows >= _PREFILL_ROWS):
+        return 0
+    return min(tpp, num_tiles)
+
+
 def _launch_options(launch: _Launch) -> dict:
     return {"grf_mode": launch.grf_mode} if _GRF_MODE else {}
 
@@ -678,6 +818,18 @@ def qsa_sparse_paged_attention_attn2(
     row_chunk = max(1, min(launch.row_chunk, rows_total, _WORKSPACE_ROWS))
     num_tiles = triton.cdiv(selection_width, launch.block_n)
     tiles_per_prog = min(launch.tiles_per_prog, num_tiles)
+    online_tiles = _prefill_online_tiles(rows_total, use_prefill_config, num_tiles)
+    online_kwargs: dict = {}
+    if online_tiles:
+        tiles_per_prog = online_tiles
+        fuse_out = triton.cdiv(num_tiles, online_tiles) == 1
+        logger.info_once(
+            "Qwen4Exp QSA attn2 prefill: %d tiles merged per program%s "
+            "(VLLM_XPU_QSA_ATTN2_PREFILL_TPP).",
+            online_tiles,
+            ", output written by the tile kernel" if fuse_out else "",
+        )
+        online_kwargs = {"ONLINE": True, "FUSE_OUT": fuse_out}
     # Both partials are carved from the held workspace (the kernels index them
     # by the launch's rows, so the views only need to be large enough).
     output_numel = num_tiles * row_chunk * q.shape[1] * head_dim
@@ -733,7 +885,22 @@ def qsa_sparse_paged_attention_attn2(
             **_launch_options(launch),
             **(pth_scales or {}),
             **int8_kwargs,
+            **online_kwargs,
+            **(
+                {
+                    "output_ptr": out[r0 : r0 + rows],
+                    "output_gate_ptr": output_gate_view[r0 : r0 + rows],
+                    "stride_output_row": out.stride(0),
+                    "stride_output_head": out.stride(1),
+                    "stride_output_gate_row": output_gate_view.stride(0),
+                    "stride_output_gate_head": output_gate_view.stride(1),
+                }
+                if online_kwargs.get("FUSE_OUT")
+                else {}
+            ),
         )
+        if online_kwargs.get("FUSE_OUT"):
+            continue
         _qsa_attn2_merge_kernel[(rows, q.shape[1])](
             partial_output,
             partial_lse,
@@ -750,6 +917,7 @@ def qsa_sparse_paged_attention_attn2(
             BLOCK_N=launch.block_n,
             HEAD_DIM=head_dim,
             NUM_QUERY_HEADS=q.shape[1],
+            TILES_PER_PART=tiles_per_prog if online_kwargs else 1,
             num_warps=2,
             num_stages=1,
         )
@@ -855,9 +1023,32 @@ def warmup_qsa_sparse_paged_attention_attn2(
                 {_INT8_DOT_DECODE[int8_dot], _INT8_DOT_PREFILL[int8_dot]}
             )
         ]
+    if envs.VLLM_XPU_QSA_ATTN2_PREFILL_TPP > 1:
+        # The prefill launch with the in-place merge, as the call takes it.
+        variants.append(
+            (
+                _INT8_DOT_PREFILL[int8_dot] if int8_dot else _PREFILL,
+                {**(int8_kwargs if int8_dot else {}), "ONLINE": True},
+                q_i8_ptr if int8_dot else q_ptr,
+            )
+        )
     for launch, tile_kwargs, tile_q_ptr in variants:
         num_tiles = triton.cdiv(selection_width, launch.block_n)
         tiles_per_prog = min(launch.tiles_per_prog, num_tiles)
+        fuse_out = False
+        if tile_kwargs.get("ONLINE"):
+            tiles_per_prog = min(envs.VLLM_XPU_QSA_ATTN2_PREFILL_TPP, num_tiles)
+            fuse_out = triton.cdiv(num_tiles, tiles_per_prog) == 1
+            tile_kwargs = {**tile_kwargs, "FUSE_OUT": fuse_out}
+            if fuse_out:
+                tile_kwargs.update(
+                    output_ptr=output_ptr,
+                    output_gate_ptr=output_gate_ptr,
+                    stride_output_row=row_stride,
+                    stride_output_head=head_dim,
+                    stride_output_gate_row=row_stride,
+                    stride_output_gate_head=head_dim,
+                )
         _qsa_attn2_tile_kernel.warmup(
             tile_q_ptr,
             k_cache_ptr,
@@ -899,6 +1090,9 @@ def warmup_qsa_sparse_paged_attention_attn2(
             **tile_kwargs,
             grid=(num_rows, num_kv_heads, 1),
         )
+        if fuse_out:
+            warmed.append((launch.block_n, launch.num_dchunk, tiles_per_prog))
+            continue
         _qsa_attn2_merge_kernel.warmup(
             partial_output_ptr,
             partial_lse_ptr,
@@ -915,6 +1109,7 @@ def warmup_qsa_sparse_paged_attention_attn2(
             BLOCK_N=launch.block_n,
             HEAD_DIM=head_dim,
             NUM_QUERY_HEADS=num_query_heads,
+            TILES_PER_PART=tiles_per_prog if tile_kwargs.get("ONLINE") else 1,
             num_warps=2,
             num_stages=1,
             grid=(num_rows, num_query_heads),

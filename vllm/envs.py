@@ -362,6 +362,7 @@ if TYPE_CHECKING:
     VLLM_XPU_HC_UP_FUSED: int = 0
     VLLM_XPU_HC_UP_TILE: str = ""
     VLLM_XPU_HC_DOWN_FOLD: int = 0
+    VLLM_XPU_QSA_ATTN2_PREFILL_TPP: int = 0
     VLLM_XPU_ATTN_META_ONCE: bool = False
     VLLM_XPU_GDN_PREFILL_CHECKPOINTS: bool = False
     VLLM_XPU_MOE_ROUTE_FUSED: bool = False
@@ -2519,6 +2520,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # stored rows under an acq_rel atomic. 0 (default): the fused GEMM's own
     # quant. Read when the weights load.
     "VLLM_XPU_HC_DOWN_FOLD": lambda: int(os.getenv("VLLM_XPU_HC_DOWN_FOLD", "0")),
+    # XPU Qwen4-Exp QSA attn2, prefill region only: one program walks this many
+    # selection tiles and merges them in place (the merge kernel's log-sum-exp
+    # recurrence, run inside the tile kernel), so a row writes
+    # cdiv(tiles, N) FP32 partials instead of one per tile. At or above the
+    # row's tile count (64 at a 2,048 selection and tiles of 32) the tile
+    # kernel also applies the gate and writes the output, and the merge
+    # kernel does not run. Exact up to FP32 summation order; with one
+    # program per row the operations are the merge kernel's, in its order.
+    # 0 or 1 (default): one partial per tile, as before. Read per call.
+    "VLLM_XPU_QSA_ATTN2_PREFILL_TPP": lambda: int(
+        os.getenv("VLLM_XPU_QSA_ATTN2_PREFILL_TPP", "0")
+    ),
     # XPU attention on vllm-xpu-kernels' FA: 1 builds the spec-decode fast
     # path's metadata (14 small integer kernels) once per forward and shares it
     # across the attention layers that pass the same query starts, KV lengths
