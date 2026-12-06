@@ -364,6 +364,9 @@ if TYPE_CHECKING:
     VLLM_XPU_HC_UP_TILE: str = ""
     VLLM_XPU_HC_DOWN_FOLD: int = 0
     VLLM_XPU_QSA_ATTN2_PREFILL_TPP: int = 0
+    VLLM_XPU_QSA_PREFILL_UNION: bool = False
+    VLLM_XPU_QSA_PREFILL_UNION_TILE: int = 4
+    VLLM_XPU_QSA_PREFILL_UNION_MIN_ROWS: int = 2048
     VLLM_XPU_ATTN_META_ONCE: bool = False
     VLLM_XPU_GDN_PREFILL_CHECKPOINTS: bool = False
     VLLM_XPU_MOE_ROUTE_FUSED: bool = False
@@ -2538,6 +2541,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 or 1 (default): one partial per tile, as before. Read per call.
     "VLLM_XPU_QSA_ATTN2_PREFILL_TPP": lambda: int(
         os.getenv("VLLM_XPU_QSA_ATTN2_PREFILL_TPP", "0")
+    ),
+    # Qwen4Exp QSA on XPU: 1 runs the prefill calls (use_prefill_config and
+    # at least VLLM_XPU_QSA_PREFILL_UNION_MIN_ROWS rows) through the native
+    # qsa_union_prefill op of vllm-xpu-kernels: a tile of
+    # VLLM_XPU_QSA_PREFILL_UNION_TILE rows (4 or 8) attends the union of its
+    # rows' selected blocks once, each row masked to its own selection.
+    # 0 (default) keeps attn2. Decode calls are unchanged either way.
+    "VLLM_XPU_QSA_PREFILL_UNION": lambda: (
+        os.getenv("VLLM_XPU_QSA_PREFILL_UNION", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    "VLLM_XPU_QSA_PREFILL_UNION_TILE": lambda: int(
+        os.getenv("VLLM_XPU_QSA_PREFILL_UNION_TILE", "4")
+    ),
+    "VLLM_XPU_QSA_PREFILL_UNION_MIN_ROWS": lambda: int(
+        os.getenv("VLLM_XPU_QSA_PREFILL_UNION_MIN_ROWS", "2048")
     ),
     # XPU attention on vllm-xpu-kernels' FA: 1 builds the spec-decode fast
     # path's metadata (14 small integer kernels) once per forward and shares it

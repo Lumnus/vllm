@@ -1173,6 +1173,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     self.head_dim,
                     self.topk_indices_buffer.shape[1] - 1,
                 )
+                # The union prefill workspace (VLLM_XPU_QSA_PREFILL_UNION),
+                # held the same way; nothing when the switch is off.
+                from ..xpu.ops.qsa_union import reserve_qsa_union_profile_workspace
+
+                reserve_qsa_union_profile_workspace(
+                    output.device,
+                    cfg.scheduler_config.max_num_batched_tokens
+                    if cfg is not None
+                    else None,
+                )
             if cfg is not None:
                 spec = cfg.speculative_config
                 num_spec = spec.num_speculative_tokens if spec is not None else 0

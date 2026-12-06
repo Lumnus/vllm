@@ -911,6 +911,29 @@ def _qsa_sparse_paged_splitk(
         # physical rows with separate counts are not an XPU path.
         assert valid_counts is None, "physical QSA indices are not an XPU path"
         from ...xpu.ops.qsa_attn2 import qsa_sparse_paged_attention_attn2
+        from ...xpu.ops.qsa_union import (
+            qsa_sparse_paged_attention_union,
+            use_union_prefill,
+        )
+
+        # VLLM_XPU_QSA_PREFILL_UNION: prefill calls attend each query tile's
+        # union of selected blocks in the native op; decode stays on attn2.
+        if use_union_prefill(
+            q.shape[0], use_prefill_config, int8_dot, k_cache, q.shape[2]
+        ):
+            return qsa_sparse_paged_attention_union(
+                q,
+                k_cache,
+                v_cache,
+                indices,
+                block_table,
+                token_to_req,
+                out,
+                output_gate_view,
+                softmax_scale,
+                output_scale,
+                pth_scales=pth_scales,
+            )
 
         return qsa_sparse_paged_attention_attn2(
             q,
