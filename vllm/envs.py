@@ -360,6 +360,7 @@ if TYPE_CHECKING:
     VLLM_XPU_MOE_PLACEMENT_TRACE: str = ""
     VLLM_XPU_MOE_EPLB_OP_IDS: bool = False
     VLLM_XPU_HC_UP_FUSED: int = 0
+    VLLM_XPU_QWEN4_COMPILE: bool = False
     VLLM_XPU_HC_UP_TILE: str = ""
     VLLM_XPU_HC_DOWN_FOLD: int = 0
     VLLM_XPU_ATTN_META_ONCE: bool = False
@@ -2503,6 +2504,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 (default) keeps the linear's own quant, GEMM and the separate gated
     # mix. Read when the weights load.
     "VLLM_XPU_HC_UP_FUSED": lambda: int(os.getenv("VLLM_XPU_HC_UP_FUSED", "0")),
+    # Qwen4 (qwen4_exp, qwen4_moe) on XPU: keep torch.compile, piecewise
+    # graphs split at the QSA, GDN and PLE ops, instead of the breakable-graph
+    # default, which runs the whole forward eagerly outside the captured
+    # decode sizes. The QSA transaction then runs as one opaque op.
+    # Off by default.
+    "VLLM_XPU_QWEN4_COMPILE": lambda: os.getenv("VLLM_XPU_QWEN4_COMPILE", "0") == "1",
     # The fast fused HC up kernel's tile (VLLM_XPU_HC_UP_FUSED=3), for a
     # measurement: "bn,bk,warps" (column tile per stream, K tile, warps).
     # Empty (default): 16,128 with 4 warps, 8 at 64 rows. The bits do not

@@ -98,6 +98,19 @@ _QWEN3_5_ARCHITECTURES = frozenset(
     }
 )
 
+# The Qwen4 lane under both of its architecture spellings. With
+# VLLM_XPU_QWEN4_COMPILE=1 these keep torch.compile on XPU.
+_QWEN4_EXP_ARCHITECTURES = frozenset(
+    {
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpMTP",
+        "Qwen4MoeForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeMTP",
+    }
+)
+
 DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "AliceAIForCausalLM",
@@ -145,6 +158,20 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "Step5ForConditionalGeneration",
     }
 )
+
+
+def qwen4_xpu_compile(model_config) -> bool:
+    """VLLM_XPU_QWEN4_COMPILE=1 with a Qwen4 body on XPU: the model keeps
+    torch.compile (piecewise, split at the QSA, GDN and PLE ops) instead of
+    the breakable-graph default, which runs it eagerly."""
+    if not envs.VLLM_XPU_QWEN4_COMPILE or model_config is None:
+        return False
+    if not current_platform.is_xpu():
+        return False
+    architectures = set(getattr(model_config, "architectures", None) or ())
+    text_config = getattr(model_config, "hf_text_config", None)
+    architectures.update(getattr(text_config, "architectures", None) or ())
+    return bool(architectures & _QWEN4_EXP_ARCHITECTURES)
 
 
 @lru_cache
@@ -889,7 +916,18 @@ class VllmConfig:
         # Multimodal wrappers (e.g. Pixtral) may host a breakable text model.
         text_config = getattr(model_config, "hf_text_config", None)
         architectures.update(getattr(text_config, "architectures", None) or ())
-        return bool(architectures & default_breakable_cudagraph_architectures())
+        defaulted = architectures & default_breakable_cudagraph_architectures()
+        if defaulted and qwen4_xpu_compile(model_config):
+            # The XPU model is traceable once the QSA transaction is one
+            # opaque op (VLLM_XPU_QWEN4_COMPILE routes it there), so the
+            # prefill runs compiled instead of eagerly.
+            logger.info_once(
+                "VLLM_XPU_QWEN4_COMPILE=1: Qwen4 keeps torch.compile "
+                "(piecewise graphs split at the QSA, GDN and PLE ops); "
+                "breakable CUDA graphs are not auto-enabled."
+            )
+            return False
+        return bool(defaulted)
 
     def _uses_breakable_cudagraph_for_batch_invariance(self) -> bool:
         """Avoid freezing runtime-M tile lookup in compiled forward (#54243).
@@ -2077,7 +2115,12 @@ class VllmConfig:
             )
 
         if all(s not in self.compilation_config.custom_ops for s in ("all", "none")):
-            if (
+            if qwen4_xpu_compile(self.model_config):
+                # The XPU Qwen4 path runs its GDN, norms and activations
+                # through their XPU kernels (forward_xpu); the Inductor
+                # default 'none' would take forward_native instead.
+                self.compilation_config.custom_ops.append("all")
+            elif (
                 self.compilation_config.backend == "inductor"
                 and self.compilation_config.mode != CompilationMode.NONE
             ):
