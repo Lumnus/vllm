@@ -10,7 +10,9 @@ is injected automatically.
 
 import pytest
 from openai.types.shared import Reasoning
+from pydantic import ValidationError
 
+from vllm.entrypoints.common.cli_args import validate_reasoning_effort_map
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
 )
@@ -97,6 +99,32 @@ class TestChatCompletionReasoningEffort:
         )
         params = request.build_chat_params(None, "auto", {"medium": "low"})
         assert params.chat_template_kwargs["reasoning_effort"] == "medium"
+
+
+class TestChatCompletionUltraEffort:
+    """LUMNUS-0009: "ultra" validates like "max" and reaches the template."""
+
+    def test_ultra_passes_request_validation(self):
+        request = _build_chat_request(reasoning_effort="ultra")
+        assert request.reasoning_effort == "ultra"
+
+    def test_ultra_reaches_template_kwargs_unchanged(self):
+        request = _build_chat_request(reasoning_effort="ultra")
+        params = request.build_chat_params(None, "auto")
+        assert params.chat_template_kwargs["reasoning_effort"] == "ultra"
+        assert params.chat_template_kwargs["enable_thinking"] is True
+
+    def test_ultra_is_rewritten_only_by_an_explicit_map(self):
+        request = _build_chat_request(reasoning_effort="ultra")
+        params = request.build_chat_params(None, "auto", {"ultra": "xhigh"})
+        assert params.chat_template_kwargs["reasoning_effort"] == "xhigh"
+
+    def test_ultra_is_a_valid_effort_map_key(self):
+        validate_reasoning_effort_map({"ultra": "xhigh", "max": "xhigh"})
+
+    def test_unknown_effort_is_still_rejected(self):
+        with pytest.raises(ValidationError):
+            _build_chat_request(reasoning_effort="ultra-plus")
 
 
 class TestResponsesReasoningEffort:

@@ -296,10 +296,11 @@ class ChatCompletionRequest(OpenAIBaseModel):
         description=(
             "Constrains effort on reasoning for reasoning models. "
             "Currently supported values are none, minimal, low, medium, "
-            "high, xhigh, and max. Reducing reasoning effort can result in "
-            "faster responses and fewer tokens used on reasoning in a response. "
-            "Note that 'max' is specific to the DeepSeek V4 series and is not "
-            "part of the standard OpenAI API specification."
+            "high, xhigh, max, and ultra. Reducing reasoning effort can result "
+            "in faster responses and fewer tokens used on reasoning in a "
+            "response. Note that 'max' is specific to the DeepSeek V4 series and "
+            "'ultra' is a Lumnus extension (the chat template decides what it "
+            "means); neither is part of the standard OpenAI API specification."
         ),
     )
     thinking_token_budget: ThinkingTokenBudget = None

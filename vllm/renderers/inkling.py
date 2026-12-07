@@ -49,6 +49,7 @@ _NAMED_REASONING_EFFORT = {
     "high": 0.9,
     "xhigh": 0.99,
     "max": 0.99,
+    "ultra": 0.99,
 }
 
 
