@@ -1355,6 +1355,11 @@ class CompilationConfig:
                 # for details. Make a copy to avoid mutating the class-level
                 # list via reference.
                 self.splitting_ops = list(self._attention_ops)
+                if envs.VLLM_XPU_QWEN4_COMPILE:
+                    # Qwen4 on XPU: the QSA transaction (indexer, top-k,
+                    # sparse attention) is one opaque op that reads the
+                    # step's metadata, so the piecewise graphs end before it.
+                    self.splitting_ops.append("vllm::qwen4_exp_xpu_qsa_run")
 
                 # unified_kv_cache_update has a string param that prevents Inductor
                 # from reusing piecewise graphs. Remove it from the compiled graph.

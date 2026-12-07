@@ -915,11 +915,13 @@ class HyperConnection(nn.Module):
                 "layer: int8_dense_w8a8_fused_gemm is not in this vllm-xpu-kernels "
                 "build."
             )
-        logger.info_once(
-            "XPU HC down projection: INT8 W8A8 (per-token int8 activations, "
-            "exact int32 accumulation).",
-            scope="process",
-        )
+        if not torch.compiler.is_compiling():
+            # Dynamo cannot trace a Logger call; the compiled graph skips it.
+            logger.info_once(
+                "XPU HC down projection: INT8 W8A8 (per-token int8 activations, "
+                "exact int32 accumulation).",
+                scope="process",
+            )
         # The INT8 linear kernels keep the weight as a [K, N] view of [N, K] rows.
         weight = layer.weight
         if weight.shape[-1] != self.hc_dim:

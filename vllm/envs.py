@@ -360,8 +360,13 @@ if TYPE_CHECKING:
     VLLM_XPU_MOE_PLACEMENT_TRACE: str = ""
     VLLM_XPU_MOE_EPLB_OP_IDS: bool = False
     VLLM_XPU_HC_UP_FUSED: int = 0
+    VLLM_XPU_QWEN4_COMPILE: bool = False
     VLLM_XPU_HC_UP_TILE: str = ""
     VLLM_XPU_HC_DOWN_FOLD: int = 0
+    VLLM_XPU_QSA_ATTN2_PREFILL_TPP: int = 0
+    VLLM_XPU_QSA_PREFILL_UNION: bool = False
+    VLLM_XPU_QSA_PREFILL_UNION_TILE: int = 4
+    VLLM_XPU_QSA_PREFILL_UNION_MIN_ROWS: int = 2048
     VLLM_XPU_ATTN_META_ONCE: bool = False
     VLLM_XPU_GDN_PREFILL_CHECKPOINTS: bool = False
     VLLM_XPU_MOE_ROUTE_FUSED: bool = False
@@ -2503,6 +2508,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 (default) keeps the linear's own quant, GEMM and the separate gated
     # mix. Read when the weights load.
     "VLLM_XPU_HC_UP_FUSED": lambda: int(os.getenv("VLLM_XPU_HC_UP_FUSED", "0")),
+    # Qwen4 (qwen4_exp, qwen4_moe) on XPU: keep torch.compile, piecewise
+    # graphs split at the QSA, GDN and PLE ops, instead of the breakable-graph
+    # default, which runs the whole forward eagerly outside the captured
+    # decode sizes. The QSA transaction then runs as one opaque op.
+    # Off by default.
+    "VLLM_XPU_QWEN4_COMPILE": lambda: os.getenv("VLLM_XPU_QWEN4_COMPILE", "0") == "1",
     # The fast fused HC up kernel's tile (VLLM_XPU_HC_UP_FUSED=3), for a
     # measurement: "bn,bk,warps" (column tile per stream, K tile, warps).
     # Empty (default): 16,128 with 4 warps, 8 at 64 rows. The bits do not
@@ -2519,6 +2530,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # stored rows under an acq_rel atomic. 0 (default): the fused GEMM's own
     # quant. Read when the weights load.
     "VLLM_XPU_HC_DOWN_FOLD": lambda: int(os.getenv("VLLM_XPU_HC_DOWN_FOLD", "0")),
+    # XPU Qwen4-Exp QSA attn2, prefill region only: one program walks this many
+    # selection tiles and merges them in place (the merge kernel's log-sum-exp
+    # recurrence, run inside the tile kernel), so a row writes
+    # cdiv(tiles, N) FP32 partials instead of one per tile. At or above the
+    # row's tile count (64 at a 2,048 selection and tiles of 32) the tile
+    # kernel also applies the gate and writes the output, and the merge
+    # kernel does not run. Exact up to FP32 summation order; with one
+    # program per row the operations are the merge kernel's, in its order.
+    # 0 or 1 (default): one partial per tile, as before. Read per call.
+    "VLLM_XPU_QSA_ATTN2_PREFILL_TPP": lambda: int(
+        os.getenv("VLLM_XPU_QSA_ATTN2_PREFILL_TPP", "0")
+    ),
+    # Qwen4Exp QSA on XPU: 1 runs the prefill calls (use_prefill_config and
+    # at least VLLM_XPU_QSA_PREFILL_UNION_MIN_ROWS rows) through the native
+    # qsa_union_prefill op of vllm-xpu-kernels: a tile of
+    # VLLM_XPU_QSA_PREFILL_UNION_TILE rows (4 or 8) attends the union of its
+    # rows' selected blocks once, each row masked to its own selection.
+    # 0 (default) keeps attn2. Decode calls are unchanged either way.
+    "VLLM_XPU_QSA_PREFILL_UNION": lambda: (
+        os.getenv("VLLM_XPU_QSA_PREFILL_UNION", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    "VLLM_XPU_QSA_PREFILL_UNION_TILE": lambda: int(
+        os.getenv("VLLM_XPU_QSA_PREFILL_UNION_TILE", "4")
+    ),
+    "VLLM_XPU_QSA_PREFILL_UNION_MIN_ROWS": lambda: int(
+        os.getenv("VLLM_XPU_QSA_PREFILL_UNION_MIN_ROWS", "2048")
+    ),
     # XPU attention on vllm-xpu-kernels' FA: 1 builds the spec-decode fast
     # path's metadata (14 small integer kernels) once per forward and shares it
     # across the attention layers that pass the same query starts, KV lengths
