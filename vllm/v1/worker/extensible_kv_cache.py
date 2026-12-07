@@ -1969,13 +1969,15 @@ def kv_cache_lent_for_weight_update(
     if kv_cache is None:
         yield
         return
+    # Read before the release: release_physical() lifts the cap (and drops the
+    # budget), and recommit() restores only the cap.
+    torch_memory_limit = kv_cache.torch_memory_limit
+    torch_memory_budget = getattr(kv_cache, "torch_memory_budget", None)
     lent = _release_for_weight_update(
         kv_cache, model, reclaimable=reclaimable, fail_if_short=fail_if_short
     )
     # Weight processing allocates through torch, beyond the cap sized for
     # serving.
-    torch_memory_limit = kv_cache.torch_memory_limit
-    torch_memory_budget = getattr(kv_cache, "torch_memory_budget", None)
     if torch_memory_limit is not None:
         kv_cache.set_torch_memory_limit(None)
     try:
