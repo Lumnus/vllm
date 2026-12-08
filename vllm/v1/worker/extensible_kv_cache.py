@@ -65,11 +65,17 @@ logger = init_logger(__name__)
 # first requests need: with no margin the cache grew from 765,379 tokens (floor
 # 256 MiB, fraction 0.25) to 801,549, and a stress run (16-stream decode, 2K x
 # 16 prefill, needles at 128K and 240K) passed with no preemptions and a lower
-# peak than the estimate path, so XPU keeps none.
+# peak than the estimate path, so XPU keeps no margin for that. It still
+# keeps the non-torch reserve below (the same 256 MiB): the torch cap leaves
+# that reserve out of what stays free after sizing, so without it in the
+# margin it came out of the transient peak torch was sized for. On a 2-card
+# Arc Pro B70 (the hybrid MoE at tensor parallel 2, 0.79 GiB peak) that left
+# torch 0.29 GiB above its reservation while serving three concurrent 4K
+# prefills grew it by 0.62 GiB and memory outside torch by 0.17 GiB.
 KV_CACHE_MARGIN_FLOOR_BYTES = (
     3 << 30
     if current_platform.is_rocm()
-    else 0
+    else 1 << 28
     if current_platform.is_xpu()
     else 1 << 30
 )
@@ -90,8 +96,15 @@ KV_CACHE_KEEP_RESERVE_GROWTH = not current_platform.is_xpu()
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
 # allocator is capped to leave it free. The rest absorbs torch's fragmentation,
 # which scales with the transient where these do not: serving grew them by at
-# most 0.17 GiB on MI355 and not at all on GB200.
-KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 29
+# most 0.17 GiB on MI355, not at all on GB200, and by 0.17 GiB on Arc Pro B70
+# (two cards, speculative decoding), where XPU's margin is this reserve alone.
+KV_CACHE_NON_TORCH_RESERVE_BYTES = (
+    1 << 30
+    if current_platform.is_rocm()
+    else 1 << 28
+    if current_platform.is_xpu()
+    else 1 << 29
+)
 # Share of the headroom warmup leaves uncommitted, on top of the profiled
 # activation peak, for transients the profiling run does not exercise.
 KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1
@@ -690,14 +703,23 @@ class ExtensibleKVCache:
 
 
 def _allocator_total_memory(device: torch.device) -> int:
-    """The device total the cap is turned into a memory fraction against."""
+    """The device total the cap is turned into a memory fraction against: the
+    total the caching allocator multiplies the fraction by. XPU's allocator
+    multiplies by the device properties' total, which the platform's memory
+    info reports lower (30.3 against 31.89 GiB on Arc Pro B70); a fraction of
+    the memory info total let torch reserve 5 % above its cap, into the
+    memory kept free for allocations outside it."""
+    if device.type == "xpu":
+        properties_total = _device_properties_total_memory(device)
+        if properties_total:
+            return properties_total
     return torch.accelerator.get_memory_info(device)[1]
 
 
 def _device_properties_total_memory(device: torch.device) -> int | None:
     """The device properties' total, which a caching allocator may multiply
-    the fraction by instead of the total above; None where not available.
-    Only logged, so that a card shows whether the two differ."""
+    the fraction by instead of the memory info total; None where not
+    available. XPU's cap is turned into a fraction against it."""
     try:
         properties = torch.get_device_module(device).get_device_properties(device)
         return int(properties.total_memory)
